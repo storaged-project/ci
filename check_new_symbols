@@ -1,0 +1,82 @@
+#!/usr/bin/python3
+
+import argparse
+import os
+import subprocess
+import sys
+import tempfile
+
+
+def run_command(command, cwd=None):
+    res = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, cwd=cwd)
+
+    out, err = res.communicate()
+    return (res.returncode, out.decode().strip(), err.decode().strip())
+
+
+def _compile(workdir):
+    ret, out, err = run_command("./autogen.sh && ./configure && make -j", cwd=workdir)
+    if ret != 0:
+        raise RuntimeError("Compilation failed:\n%s\n%s" % (out, err))
+
+
+def _get_symbols(workdir=None):
+    symbols = []
+    for root, _, files in os.walk(workdir):
+        for filename in files:
+            if filename.endswith(".so"):
+                fpath = os.path.join(root, filename)
+                ret, out, _err = run_command("nm -D --defined-only --format just-symbols %s" % fpath,
+                                             cwd=workdir)
+                if ret != 0:
+                    raise RuntimeError("Failed to get symbols from %s" % fpath)
+                symbols.extend(out.split())
+    return sorted(symbols)
+
+
+def _check_stable(project):
+    symbols = []
+    with tempfile.TemporaryDirectory() as dname:
+        ret, _out, err = run_command("git clone https://github.com/storaged-project/%s" % project,
+                                     cwd=dname)
+        if ret != 0:
+            raise RuntimeError("Failed to clone %s: %s" % (project, err))
+
+        workdir = os.path.join(dname, project)
+        _compile(workdir)
+        symbols = _get_symbols(workdir)
+
+    return symbols
+
+
+def _check_latest():
+    workdir = os.getcwd()
+    _compile(workdir)
+    return _get_symbols(workdir)
+
+
+def run_checks(project):
+    stable_symbols = _check_stable(project)
+    latest_symbols = _check_latest()
+
+    new_symbols = [s for s in latest_symbols if s and not s in stable_symbols]
+    private_symbols = [s for s in new_symbols if not s.startswith("bd_")]
+
+    if private_symbols:
+        print("New private symbols found:\n%s" % "\n".join(private_symbols))
+        return False
+
+    return True
+
+
+if __name__ == '__main__':
+
+    argparser = argparse.ArgumentParser(description='spell checker')
+    argparser.add_argument('-p', '--project', dest='project', action='store',
+                           help='project to run tests for', required=True)
+    args = argparser.parse_args()
+
+    suc = run_checks(args.project)
+
+    sys.exit(0 if suc else 1)
