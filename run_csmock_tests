@@ -5,6 +5,7 @@ import configparser
 import fcntl
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -23,6 +24,7 @@ CSMOCK_PROFILE = 'csmock_profile'
 MOCK_DIR = '/etc/mock'
 MOCK_PREFIX = 'storage'
 MOCK_ARCH = 'x86_64'
+DEFAULT_COPR_REPO = '@storage/udisks-daily'
 
 SCAN_LOG_FILES = ['scan-results.html', 'scan-results.err', 'scan.log']
 
@@ -70,9 +72,13 @@ def _get_default_profile():
     return '-'.join(default_name.split('-')[:2])
 
 
-def _prepare_mock_config(mock_profile):
-    name = f'{MOCK_PREFIX}-{mock_profile}-{MOCK_ARCH}'
+def _copr_repo_arg(value):
+    if not re.fullmatch(r'@?[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*', value):
+        raise argparse.ArgumentTypeError('expected a Copr repository in OWNER/PROJECT or @GROUP/PROJECT format')
+    return value
 
+
+def _prepare_mock_config(mock_profile, name, copr_repos):
     profile = f'''
 include("/etc/mock/{mock_profile}-{MOCK_ARCH}.cfg")
 
@@ -81,24 +87,27 @@ config_opts["root"] = "{name}"
 config_opts["nosync"] = True
 
 config_opts["yum.conf"] += """
+'''
 
-[group_storage-udisks-daily]
-name=Copr repo for udisks-daily owned by @storage
-baseurl=https://copr-be.cloud.fedoraproject.org/results/@storage/udisks-daily/{mock_profile}-$basearch/
+    for copr_repo in dict.fromkeys((DEFAULT_COPR_REPO, *copr_repos)):
+        owner, project = copr_repo.split('/')
+        owner_id = f'group:{owner[1:]}' if owner.startswith('@') else f'user:{owner}'
+        profile += f'''
+[copr:{owner_id}:{project}]
+name=Copr repo for {project} owned by {owner}
+baseurl=https://copr-be.cloud.fedoraproject.org/results/{copr_repo}/{mock_profile}-$basearch/
 enabled=1
 skip_if_unavailable=True
-"""
 '''
+    profile += '"""\n'
 
     if not os.path.exists(MOCK_DIR):
         os.makedirs(MOCK_DIR)
 
     write_file(os.path.join(MOCK_DIR, f'{name}.cfg'), profile)
 
-    return name
 
-
-def run_csmock_tests(project_config, tools, mock_profiles):
+def run_csmock_tests(project_config, tools, mock_profiles, copr_repos=()):
     # build srpm from master branch
     try:
         stable_srpm_builder = SRPMBuilder(project_config)
@@ -138,18 +147,20 @@ def run_csmock_tests(project_config, tools, mock_profiles):
         log.info(msg)
         log.info('-' * len(msg) + '\n')
 
-        # prepare our custom mock profile
-        mock_profile = _prepare_mock_config(mock_profile)
+        name = f'{MOCK_PREFIX}-{mock_profile}-{MOCK_ARCH}'
 
         # extra arguments
         extra = '--cppcheck-add-flag="--check-level=exhaustive"'
 
-        with flock('/tmp/mock_%s.lock' % mock_profile):
+        with flock('/tmp/mock_%s.lock' % name):
+            # Keep another invocation from replacing the config during the scan.
+            _prepare_mock_config(mock_profile, name, copr_repos)
             ret, _out, err = run_command('csmock --no-print-defects %s %s '
                                          '--base-srpm %s %s %s' % (extra, tools_cmd, stable_srpm,
-                                                                   '-r %s' % mock_profile,
-                                                                   new_srpm))
+                                                                    '-r %s' % name,
+                                                                    new_srpm))
 
+        mock_profile = name
         if ret != 0:
             log.error('Profile %s: Running csmock failed:\n%s.', mock_profile, err)
             success = False
@@ -222,8 +233,11 @@ if __name__ == '__main__':
                            help='config file location', required=True)
     argparser.add_argument('-t', '--tools', dest='tools', nargs='*', action='store',
                            help='csmock tools to use (defaults to all available tools)')
-    argparser.add_argument('-r', '--roots', dest='roots', nargs='+', action='store',
+    argparser.add_argument('-r', '--roots', dest='roots', nargs='+', action='store', default=['default'],
                            help='mock profiles to use (defaults to mock\'s default)')
+    argparser.add_argument('--copr-repo', action='append', type=_copr_repo_arg, default=[],
+                           metavar='OWNER/PROJECT',
+                           help='extra Copr repository for Mock build dependencies (repeatable; groups use @GROUP/PROJECT)')
     args = argparser.parse_args()
 
     if not os.path.exists(args.config):
@@ -239,6 +253,6 @@ if __name__ == '__main__':
     config = configparser.ConfigParser()
     config.read(args.config)
 
-    suc = run_csmock_tests(config[args.project], args.tools, args.roots)
+    suc = run_csmock_tests(config[args.project], args.tools, args.roots, args.copr_repo)
 
     sys.exit(0 if suc else 1)
