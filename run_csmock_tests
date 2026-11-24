@@ -1,7 +1,6 @@
 #!/usr/bin/python3
 
 import argparse
-import configparser
 import fcntl
 import logging
 import os
@@ -10,12 +9,10 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 
 from contextlib import contextmanager
-
-from copr_builder import PACKAGE_CONF, GIT_BRANCH_CONF
-from copr_builder.srpm_builder import SRPMBuilder
-from copr_builder.errors import SRPMBuilderError
+from pathlib import Path
 
 
 CSMOCK_TOOLS = 'csmock_tools'
@@ -30,14 +27,6 @@ SCAN_LOG_FILES = ['scan-results.html', 'scan-results.err', 'scan.log']
 
 
 log = logging.getLogger("csmock")
-
-
-def run_command(command, cwd=None):
-    res = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, cwd=cwd)
-
-    out, err = res.communicate()
-    return (res.returncode, out.decode("utf-8", "replace").strip(), err.decode("utf-8", "replace").strip())
 
 
 def _get_tarball(output):
@@ -107,34 +96,68 @@ skip_if_unavailable=True
     write_file(os.path.join(MOCK_DIR, f'{name}.cfg'), profile)
 
 
-def run_csmock_tests(project_config, tools, mock_profiles, copr_repos=()):
-    # build srpm from master branch
-    try:
-        stable_srpm_builder = SRPMBuilder(project_config)
-        stable_srpm_builder.prepare_build()
-        stable_srpm_builder.make_archive()
-        stable_srpm = stable_srpm_builder.build()
-    except SRPMBuilderError as e:
-        log.error('Failed to generate SRPM for %s:\n%s', project_config[PACKAGE_CONF], str(e))
-        return False
-    else:
-        log.info('SRPM for %s from %s successfully created.', project_config[PACKAGE_CONF], project_config[GIT_BRANCH_CONF])
+def _run_git(*args):
+    subprocess.run(['git', *args], check=True, capture_output=True, text=True, errors='replace')
 
-    # build new srpm from current directory
-    try:
-        new_srpm_builder = SRPMBuilder(project_config, git_dir='.')
-        new_srpm_builder.make_archive()
-        new_srpm = new_srpm_builder.build()
-    except SRPMBuilderError as e:
-        log.error('Failed to generate SRPM for %s:\n%s', project_config[PACKAGE_CONF], str(e))
-        return False
-    else:
-        log.info('SRPM for %s from local git successfully created.', project_config[PACKAGE_CONF])
 
+@contextmanager
+def _candidate_worktree(repo_dir):
+    # Packit actions can rewrite specs and leave build artifacts behind.
+    _run_git('worktree', 'add', '--detach', repo_dir, 'HEAD')
+    try:
+        yield
+    finally:
+        _run_git('worktree', 'remove', '--force', repo_dir)
+
+
+def _build_srpm(repo_dir, srpm_dir):
+    from packit.api import PackitAPI
+    from packit.config import Config, get_local_package_config
+    from packit.local_project import LocalProject
+
+    project = LocalProject(working_dir=repo_dir, offline=True)
+    package_config = get_local_package_config(repo_dir, repo_name=project.repo_name)
+    api = PackitAPI(config=Config(), package_config=package_config, upstream_local_project=project)
+    srpm_dir.mkdir()
+    return api.create_srpm(srpm_dir=srpm_dir, update_release=False)
+
+
+def run_csmock_tests(base_url, tools, mock_profiles, copr_repos=()):
+    try:
+        from packit.exceptions import PackitException
+    except ImportError:
+        log.error('Packit is required to build SRPMs. On Fedora, install python3-packit.')
+        return False
+
+    with tempfile.TemporaryDirectory(prefix='csmock-') as tmpdir:
+        tmpdir = Path(tmpdir)
+        baseline = tmpdir / 'baseline'
+        candidate = tmpdir / 'candidate'
+        source = 'the baseline default branch'
+        try:
+            _run_git('clone', '--single-branch', '--', base_url, baseline)
+            stable_srpm = _build_srpm(baseline, tmpdir / 'baseline-srpm')
+            log.info('Baseline SRPM created: %s', stable_srpm.name)
+
+            source = 'local HEAD'
+            with _candidate_worktree(candidate):
+                new_srpm = _build_srpm(candidate, tmpdir / 'candidate-srpm')
+            log.info('Candidate SRPM created: %s', new_srpm.name)
+        except subprocess.CalledProcessError as e:
+            log.error('Failed to prepare %s:\n%s', source, e.stderr.strip() or e)
+            return False
+        except (PackitException, OSError) as e:
+            log.error('Failed to generate SRPM from %s:\n%s', source, e)
+            return False
+
+        return _compare_srpms(stable_srpm, new_srpm, tools, mock_profiles, copr_repos)
+
+
+def _compare_srpms(stable_srpm, new_srpm, tools, mock_profiles, copr_repos):
     if tools is None or tools == ['all']:
-        tools_cmd = '--all-tools'
+        tools_args = ['--all-tools']
     else:
-        tools_cmd = '--tools %s' % ','.join(tools)
+        tools_args = ['--tools', ','.join(tools)]
 
     success = True
     for mock_profile in mock_profiles:
@@ -149,16 +172,19 @@ def run_csmock_tests(project_config, tools, mock_profiles, copr_repos=()):
 
         name = f'{MOCK_PREFIX}-{mock_profile}-{MOCK_ARCH}'
 
-        # extra arguments
-        extra = '--cppcheck-add-flag="--check-level=exhaustive"'
-
         with flock('/tmp/mock_%s.lock' % name):
             # Keep another invocation from replacing the config during the scan.
             _prepare_mock_config(mock_profile, name, copr_repos)
-            ret, _out, err = run_command('csmock --no-print-defects %s %s '
-                                         '--base-srpm %s %s %s' % (extra, tools_cmd, stable_srpm,
-                                                                    '-r %s' % name,
-                                                                    new_srpm))
+            try:
+                result = subprocess.run(
+                    ['csmock', '--no-print-defects', '--cppcheck-add-flag=--check-level=exhaustive',
+                     *tools_args, '--base-srpm', stable_srpm, '-r', name, new_srpm],
+                    capture_output=True, text=True, errors='replace',
+                )
+            except OSError as e:
+                log.error('Profile %s: Could not start csmock: %s', name, e)
+                return False
+        ret, err = result.returncode, result.stderr.strip()
 
         mock_profile = name
         if ret != 0:
@@ -227,10 +253,8 @@ if __name__ == '__main__':
 
     argparser = argparse.ArgumentParser(description='csmock test')
     argparser.add_argument('-v', '--verbose', action='store_true', help='print debug messages')
-    argparser.add_argument('-p', '--project', dest='project', action='store',
-                           help='project to run tests for', required=True)
-    argparser.add_argument('-c', '--config', dest='config', action='store',
-                           help='config file location', required=True)
+    argparser.add_argument('--base-url', metavar='URL', required=True,
+                           help='Git repository URL whose default branch to use as the baseline')
     argparser.add_argument('-t', '--tools', dest='tools', nargs='*', action='store',
                            help='csmock tools to use (defaults to all available tools)')
     argparser.add_argument('-r', '--roots', dest='roots', nargs='+', action='store', default=['default'],
@@ -240,19 +264,13 @@ if __name__ == '__main__':
                            help='extra Copr repository for Mock build dependencies (repeatable; groups use @GROUP/PROJECT)')
     args = argparser.parse_args()
 
-    if not os.path.exists(args.config):
-        print('Config file "%s" not found.', args.config)
-        sys.exit(1)
-
     logging.basicConfig(stream=sys.stderr, format='%(name)s: %(message)s')
     if args.verbose:
         log.setLevel(logging.DEBUG)
+        logging.getLogger('packit').setLevel(logging.DEBUG)
     else:
         log.setLevel(logging.INFO)
 
-    config = configparser.ConfigParser()
-    config.read(args.config)
-
-    suc = run_csmock_tests(config[args.project], args.tools, args.roots, args.copr_repo)
+    suc = run_csmock_tests(args.base_url, args.tools, args.roots, args.copr_repo)
 
     sys.exit(0 if suc else 1)
